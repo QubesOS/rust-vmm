@@ -163,15 +163,16 @@ impl<B: Bitmap> GuestMemoryRegion for GuestRegionMmap<B> {
     }
 
     fn get_host_address(&self, addr: MemoryRegionAddress) -> guest_memory::Result<*mut u8> {
+        let addr = self
+            .check_address(addr)
+            .ok_or(guest_memory::Error::InvalidBackendAddress)?;
+        let base = self.mapping.as_ptr();
+        if base.is_null() {
+            return Err(guest_memory::Error::HostAddressNotAvailable);
+        }
         // Not sure why wrapping_offset is not unsafe.  Anyway this
         // is safe because we've just range-checked addr using check_address.
-        self.check_address(addr)
-            .ok_or(guest_memory::Error::InvalidBackendAddress)
-            .map(|addr| {
-                self.mapping
-                    .as_ptr()
-                    .wrapping_offset(addr.raw_value() as isize)
-            })
+        Ok(base.wrapping_offset(addr.raw_value() as isize))
     }
 
     fn file_offset(&self) -> Option<&FileOffset> {

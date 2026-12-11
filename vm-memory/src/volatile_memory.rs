@@ -30,7 +30,7 @@ use std::cmp::min;
 use std::io;
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
-use std::ptr::copy;
+use std::ptr::{copy, copy_nonoverlapping};
 use std::ptr::{read_volatile, write_volatile};
 use std::result;
 use std::sync::atomic::Ordering;
@@ -44,6 +44,24 @@ use crate::mmap::xen::{MmapXen as MmapInfo, MmapXenSlice};
 
 #[cfg(not(feature = "xen"))]
 type MmapInfo = std::marker::PhantomData<()>;
+
+#[cfg(all(feature = "backend-mmap", feature = "xen", target_family = "unix"))]
+fn lazy_grant_range(
+    mmap: Option<&MmapInfo>,
+    addr: *const u8,
+    len: usize,
+) -> Option<(u32, u64, u64)> {
+    mmap.and_then(|m| m.lazy_grant_range(addr, len))
+}
+
+#[cfg(not(all(feature = "backend-mmap", feature = "xen", target_family = "unix")))]
+fn lazy_grant_range(
+    _mmap: Option<&MmapInfo>,
+    _addr: *const u8,
+    _len: usize,
+) -> Option<(u32, u64, u64)> {
+    None
+}
 
 use crate::io::{retry_eintr, ReadVolatile, WriteVolatile};
 use copy_slice_impl::{copy_from_volatile_slice, copy_to_volatile_slice};
@@ -64,6 +82,9 @@ pub enum Error {
     /// Trying to obtain a misaligned reference.
     #[error("address 0x{addr:x} is not aligned to {alignment:?}")]
     Misaligned { addr: usize, alignment: usize },
+    /// Direct references cannot outlive a temporary lazy Xen grant mapping.
+    #[error("direct references are not available for lazily mapped memory")]
+    UnsupportedLazyMapping,
     /// Writing to memory failed
     #[error("{0}")]
     IOError(io::Error),
@@ -204,6 +225,9 @@ pub trait VolatileMemory {
     /// [`Error`](enum.Error.html).
     unsafe fn aligned_as_ref<T: ByteValued>(&self, offset: usize) -> Result<&T> {
         let slice = self.get_slice(offset, size_of::<T>())?;
+        if slice.mmap.is_some() {
+            return Err(Error::UnsupportedLazyMapping);
+        }
         slice.check_alignment(align_of::<T>())?;
 
         assert_eq!(
@@ -240,6 +264,9 @@ pub trait VolatileMemory {
     #[allow(clippy::mut_from_ref)]
     unsafe fn aligned_as_mut<T: ByteValued>(&self, offset: usize) -> Result<&mut T> {
         let slice = self.get_slice(offset, size_of::<T>())?;
+        if slice.mmap.is_some() {
+            return Err(Error::UnsupportedLazyMapping);
+        }
         slice.check_alignment(align_of::<T>())?;
 
         assert_eq!(
@@ -269,6 +296,9 @@ pub trait VolatileMemory {
     /// [`Error`](enum.Error.html).
     fn get_atomic_ref<T: AtomicInteger>(&self, offset: usize) -> Result<&T> {
         let slice = self.get_slice(offset, size_of::<T>())?;
+        if slice.mmap.is_some() {
+            return Err(Error::UnsupportedLazyMapping);
+        }
         slice.check_alignment(align_of::<T>())?;
 
         assert_eq!(
@@ -343,7 +373,7 @@ impl PtrGuard {
         #[cfg(all(feature = "xen", target_family = "unix"))]
         let (addr, _slice) = {
             let prot = if write {
-                libc::PROT_WRITE
+                libc::PROT_READ | libc::PROT_WRITE
             } else {
                 libc::PROT_READ
             };
@@ -519,7 +549,7 @@ impl<'a, B: BitmapSlice> VolatileSlice<'a, B> {
         // the lifetime is the same as the original slice.
         unsafe {
             Ok(VolatileSlice::with_bitmap(
-                self.addr.add(offset),
+                self.addr.wrapping_add(offset),
                 count,
                 self.bitmap.slice_at(offset),
                 self.mmap,
@@ -547,7 +577,7 @@ impl<'a, B: BitmapSlice> VolatileSlice<'a, B> {
         // memory of the original slice.
         unsafe {
             Ok(VolatileSlice::with_bitmap(
-                self.addr.add(count),
+                self.addr.wrapping_add(count),
                 new_size,
                 self.bitmap.slice_at(count),
                 self.mmap,
@@ -625,11 +655,59 @@ impl<'a, B: BitmapSlice> VolatileSlice<'a, B> {
         // are created, and they never escape the VolatileSlices.
         // FIXME: ... however, is it really okay to mix non-volatile
         // operations such as copy with read_volatile and write_volatile?
-        unsafe {
-            let count = min(self.size, slice.size);
-            copy(self.addr, slice.addr, count);
-            slice.bitmap.mark_dirty(0, count);
+        let count = min(self.size, slice.size);
+        if count == 0 {
+            return;
         }
+        let src_guard = PtrGuard::read(self.mmap, self.addr, count);
+        let dst_guard = PtrGuardMut::write(slice.mmap, slice.addr, count);
+        if let (Some((s_dom, s_start, s_end)), Some((d_dom, d_start, d_end))) = (
+            lazy_grant_range(self.mmap, self.addr, count),
+            lazy_grant_range(slice.mmap, slice.addr, count),
+        ) {
+            if s_dom == d_dom && s_start < d_end && d_start < s_end {
+                if s_start < d_start {
+                    let step = (d_start - s_start) as usize;
+                    let mut rem = count;
+                    while rem > 0 {
+                        let chunk = min(rem, step);
+                        rem -= chunk;
+                        // SAFETY: Each backward chunk is <= step bytes, so source and
+                        // destination physical grant ranges are strictly disjoint.
+                        unsafe {
+                            copy_nonoverlapping(
+                                src_guard.as_ptr().add(rem),
+                                dst_guard.as_ptr().add(rem),
+                                chunk,
+                            );
+                        }
+                    }
+                } else if d_start < s_start {
+                    let step = (s_start - d_start) as usize;
+                    let mut off = 0;
+                    while off < count {
+                        let chunk = min(count - off, step);
+                        // SAFETY: Each forward chunk is <= step bytes, so source and
+                        // destination physical grant ranges are strictly disjoint.
+                        unsafe {
+                            copy_nonoverlapping(
+                                src_guard.as_ptr().add(off),
+                                dst_guard.as_ptr().add(off),
+                                chunk,
+                            );
+                        }
+                        off += chunk;
+                    }
+                }
+            } else {
+                // SAFETY: Both guards are valid for `count` bytes and map disjoint physical pages.
+                unsafe { copy_nonoverlapping(src_guard.as_ptr(), dst_guard.as_ptr(), count) };
+            }
+        } else {
+            // SAFETY: Both guards keep mappings alive and expose pointers valid for `count` bytes.
+            unsafe { copy(src_guard.as_ptr(), dst_guard.as_ptr(), count) };
+        }
+        slice.bitmap.mark_dirty(0, count);
     }
 
     /// Copies as many elements of type `T` as possible from `buf` to this slice.
@@ -849,15 +927,23 @@ impl<B: BitmapSlice> Bytes<usize> for VolatileSlice<'_, B> {
     }
 
     fn store<T: AtomicAccess>(&self, val: T, addr: usize, order: Ordering) -> Result<()> {
-        self.get_atomic_ref::<T::A>(addr).map(|r| {
-            r.store(val.into(), order);
-            self.bitmap.mark_dirty(addr, size_of::<T>())
-        })
+        let slice = self.get_slice(addr, size_of::<T>())?;
+        slice.check_alignment(align_of::<T::A>())?;
+        let guard = slice.ptr_guard_mut();
+        // SAFETY: The guard keeps the read-write mapping alive and the slice checks size and alignment.
+        unsafe { &*(guard.as_ptr() as *const T::A) }.store(val.into(), order);
+        self.bitmap.mark_dirty(addr, size_of::<T>());
+        Ok(())
     }
 
     fn load<T: AtomicAccess>(&self, addr: usize, order: Ordering) -> Result<T> {
-        self.get_atomic_ref::<T::A>(addr)
-            .map(|r| r.load(order).into())
+        let slice = self.get_slice(addr, size_of::<T>())?;
+        slice.check_alignment(align_of::<T::A>())?;
+        let guard = slice.ptr_guard();
+        // SAFETY: The guard keeps the mapping alive and the slice checks size and alignment.
+        Ok(unsafe { &*(guard.as_ptr() as *const T::A) }
+            .load(order)
+            .into())
     }
 }
 
@@ -1118,12 +1204,12 @@ where
 
     /// Returns a guard for the pointer to the underlying memory.
     pub fn ptr_guard(&self) -> PtrGuard {
-        PtrGuard::read(self.mmap, self.addr, self.len())
+        PtrGuard::read(self.mmap, self.addr, self.len() * self.element_size())
     }
 
     /// Returns a mutable guard for the pointer to the underlying memory.
     pub fn ptr_guard_mut(&self) -> PtrGuardMut {
-        PtrGuardMut::write(self.mmap, self.addr, self.len())
+        PtrGuardMut::write(self.mmap, self.addr, self.len() * self.element_size())
     }
 
     /// Borrows the inner `BitmapSlice`.
@@ -1156,7 +1242,7 @@ where
         unsafe {
             // byteofs must fit in an isize as it was checked in get_array_ref.
             let byteofs = (self.element_size() * index) as isize;
-            let ptr = self.addr.offset(byteofs);
+            let ptr = self.addr.wrapping_add(byteofs as usize);
             VolatileRef::with_bitmap(ptr, self.bitmap.slice_at(byteofs as usize), self.mmap)
         }
     }
@@ -1211,11 +1297,15 @@ where
             };
         }
 
-        let guard = self.ptr_guard();
-        let mut ptr = guard.as_ptr() as *const Packed<T>;
-        let start = ptr;
+        let count = min(self.len(), buf.len());
+        if count == 0 {
+            return 0;
+        }
 
-        for v in buf.iter_mut().take(self.len()) {
+        let guard = PtrGuard::read(self.mmap, self.addr, count * self.element_size());
+        let mut ptr = guard.as_ptr() as *const Packed<T>;
+
+        for v in buf.iter_mut().take(count) {
             // SAFETY: read_volatile is safe because the pointers are range-checked when
             // the slices are created, and they never escape the VolatileSlices.
             // ptr::add is safe because get_array_ref() validated that
@@ -1226,8 +1316,7 @@ where
             }
         }
 
-        // SAFETY: It is guaranteed that start and ptr point to the regions of the same slice.
-        unsafe { ptr.offset_from(start) as usize }
+        count
     }
 
     /// Copies as many bytes as possible from this slice to the provided `slice`.
@@ -1250,15 +1339,7 @@ where
     /// }
     /// ```
     pub fn copy_to_volatile_slice<S: BitmapSlice>(&self, slice: VolatileSlice<S>) {
-        // SAFETY: Safe because the pointers are range-checked when the slices
-        // are created, and they never escape the VolatileSlices.
-        // FIXME: ... however, is it really okay to mix non-volatile
-        // operations such as copy with read_volatile and write_volatile?
-        unsafe {
-            let count = min(self.len() * self.element_size(), slice.size);
-            copy(self.addr, slice.addr, count);
-            slice.bitmap.mark_dirty(0, count);
-        }
+        self.to_slice().copy_to_volatile_slice(slice);
     }
 
     /// Copies as many elements of type `T` as possible from `buf` to this slice.
@@ -1297,11 +1378,15 @@ where
             // - size is always a multiple of alignment, so treating *const T as *const u8 is fine
             unsafe { copy_to_volatile_slice(&destination, buf.as_ptr() as *const u8, total) };
         } else {
-            let guard = self.ptr_guard_mut();
-            let start = guard.as_ptr();
-            let mut ptr = start as *mut Packed<T>;
+            let count = min(self.len(), buf.len());
+            if count == 0 {
+                return;
+            }
+            let byte_len = count * self.element_size();
+            let guard = PtrGuardMut::write(self.mmap, self.addr, byte_len);
+            let mut ptr = guard.as_ptr() as *mut Packed<T>;
 
-            for &v in buf.iter().take(self.len()) {
+            for &v in buf.iter().take(count) {
                 // SAFETY: write_volatile is safe because the pointers are range-checked when
                 // the slices are created, and they never escape the VolatileSlices.
                 // ptr::add is safe because get_array_ref() validated that
@@ -1312,7 +1397,7 @@ where
                 }
             }
 
-            self.bitmap.mark_dirty(0, ptr as usize - start as usize);
+            self.bitmap.mark_dirty(0, byte_len);
         }
     }
 }
@@ -1435,7 +1520,7 @@ pub(crate) mod copy_slice_impl {
         slice: &VolatileSlice<'_, B>,
         total: usize,
     ) -> usize {
-        let guard = slice.ptr_guard();
+        let guard = PtrGuard::read(slice.mmap, slice.addr, total);
 
         // SAFETY: guaranteed by function invariants.
         copy_slice(dst, guard.as_ptr(), total)
@@ -1450,7 +1535,7 @@ pub(crate) mod copy_slice_impl {
         src: *const u8,
         total: usize,
     ) -> usize {
-        let guard = slice.ptr_guard_mut();
+        let guard = PtrGuardMut::write(slice.mmap, slice.addr, total);
 
         // SAFETY: guaranteed by function invariants.
         let count = copy_slice(guard.as_ptr(), src, total);
