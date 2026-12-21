@@ -200,10 +200,11 @@ pub trait VolatileMemory {
     ///
     /// # Errors
     ///
-    /// If the resulting pointer is not aligned, this method will return an
-    /// [`Error`](enum.Error.html).
+    /// If the resulting pointer is not aligned, or the memory is only mapped for the duration
+    /// of each access, this method will return an [`Error`](enum.Error.html).
     unsafe fn aligned_as_ref<T: ByteValued>(&self, offset: usize) -> Result<&T> {
         let slice = self.get_slice(offset, size_of::<T>())?;
+        slice.check_permanently_mapped()?;
         slice.check_alignment(align_of::<T>())?;
 
         assert_eq!(
@@ -233,13 +234,14 @@ pub trait VolatileMemory {
     ///
     /// # Errors
     ///
-    /// If the resulting pointer is not aligned, this method will return an
-    /// [`Error`](enum.Error.html).
+    /// If the resulting pointer is not aligned, or the memory is only mapped for the duration
+    /// of each access, this method will return an [`Error`](enum.Error.html).
     // the function is unsafe, and the conversion is safe if following the safety
     // instrutions above
     #[allow(clippy::mut_from_ref)]
     unsafe fn aligned_as_mut<T: ByteValued>(&self, offset: usize) -> Result<&mut T> {
         let slice = self.get_slice(offset, size_of::<T>())?;
+        slice.check_permanently_mapped()?;
         slice.check_alignment(align_of::<T>())?;
 
         assert_eq!(
@@ -265,10 +267,11 @@ pub trait VolatileMemory {
     ///
     /// # Errors
     ///
-    /// If the resulting pointer is not aligned, this method will return an
-    /// [`Error`](enum.Error.html).
+    /// If the resulting pointer is not aligned, or the memory is only mapped for the duration
+    /// of each access, this method will return an [`Error`](enum.Error.html).
     fn get_atomic_ref<T: AtomicInteger>(&self, offset: usize) -> Result<&T> {
         let slice = self.get_slice(offset, size_of::<T>())?;
+        slice.check_permanently_mapped()?;
         slice.check_alignment(align_of::<T>())?;
 
         assert_eq!(
@@ -519,7 +522,7 @@ impl<'a, B: BitmapSlice> VolatileSlice<'a, B> {
         // the lifetime is the same as the original slice.
         unsafe {
             Ok(VolatileSlice::with_bitmap(
-                self.addr.add(offset),
+                self.addr.wrapping_add(offset),
                 count,
                 self.bitmap.slice_at(offset),
                 self.mmap,
@@ -547,7 +550,7 @@ impl<'a, B: BitmapSlice> VolatileSlice<'a, B> {
         // memory of the original slice.
         unsafe {
             Ok(VolatileSlice::with_bitmap(
-                self.addr.add(count),
+                self.addr.wrapping_add(count),
                 new_size,
                 self.bitmap.slice_at(count),
                 self.mmap,
@@ -621,13 +624,28 @@ impl<'a, B: BitmapSlice> VolatileSlice<'a, B> {
     /// );
     /// ```
     pub fn copy_to_volatile_slice<S: BitmapSlice>(&self, slice: VolatileSlice<S>) {
+        let count = min(self.size, slice.size);
+        let (src, dst) = (self.addr as usize, slice.addr as usize);
+        if let (Some(src_mmap), Some(dst_mmap)) = (self.mmap, slice.mmap) {
+            // Overlapping parts of one lazily mapped region get separate mappings below, so
+            // `copy` couldn't tell that they overlap. Copy through a buffer instead.
+            if std::ptr::eq(src_mmap, dst_mmap) && src < dst + count && dst < src + count {
+                let mut buf = vec![0u8; count];
+                self.subslice(0, count).unwrap().copy_to(&mut buf);
+                slice.subslice(0, count).unwrap().copy_from(&buf);
+                return;
+            }
+        }
+
+        let src_guard = PtrGuard::read(self.mmap, self.addr, count);
+        let dst_guard = PtrGuardMut::write(slice.mmap, slice.addr, count);
         // SAFETY: Safe because the pointers are range-checked when the slices
-        // are created, and they never escape the VolatileSlices.
+        // are created, they never escape the VolatileSlices, and the guards keep
+        // `count` bytes of both mapped until the copy is done.
         // FIXME: ... however, is it really okay to mix non-volatile
         // operations such as copy with read_volatile and write_volatile?
         unsafe {
-            let count = min(self.size, slice.size);
-            copy(self.addr, slice.addr, count);
+            copy(src_guard.as_ptr(), dst_guard.as_ptr(), count);
             slice.bitmap.mark_dirty(0, count);
         }
     }
@@ -691,6 +709,16 @@ impl<'a, B: BitmapSlice> VolatileSlice<'a, B> {
                 addr: self.addr as usize,
                 alignment,
             });
+        }
+        Ok(())
+    }
+
+    /// Checks that a reference to this slice's memory can't outlive its mapping.
+    ///
+    /// Lazy Xen grant mappings are only mapped while a `PtrGuard` is held.
+    fn check_permanently_mapped(&self) -> Result<()> {
+        if self.mmap.is_some() {
+            return Err(Error::IOError(io::ErrorKind::Unsupported.into()));
         }
         Ok(())
     }
@@ -849,15 +877,25 @@ impl<B: BitmapSlice> Bytes<usize> for VolatileSlice<'_, B> {
     }
 
     fn store<T: AtomicAccess>(&self, val: T, addr: usize, order: Ordering) -> Result<()> {
-        self.get_atomic_ref::<T::A>(addr).map(|r| {
-            r.store(val.into(), order);
-            self.bitmap.mark_dirty(addr, size_of::<T>())
-        })
+        let slice = self.get_slice(addr, size_of::<T::A>())?;
+        slice.check_alignment(align_of::<T::A>())?;
+        let guard = slice.ptr_guard_mut();
+        // SAFETY: The slice is in bounds and aligned for `T::A`, and the guard keeps it mapped
+        // until the store is done.
+        unsafe { &*(guard.as_ptr() as *const T::A) }.store(val.into(), order);
+        self.bitmap.mark_dirty(addr, size_of::<T>());
+        Ok(())
     }
 
     fn load<T: AtomicAccess>(&self, addr: usize, order: Ordering) -> Result<T> {
-        self.get_atomic_ref::<T::A>(addr)
-            .map(|r| r.load(order).into())
+        let slice = self.get_slice(addr, size_of::<T::A>())?;
+        slice.check_alignment(align_of::<T::A>())?;
+        let guard = slice.ptr_guard();
+        // SAFETY: The slice is in bounds and aligned for `T::A`, and the guard keeps it mapped
+        // until the load is done.
+        Ok(unsafe { &*(guard.as_ptr() as *const T::A) }
+            .load(order)
+            .into())
     }
 }
 
@@ -1118,12 +1156,12 @@ where
 
     /// Returns a guard for the pointer to the underlying memory.
     pub fn ptr_guard(&self) -> PtrGuard {
-        PtrGuard::read(self.mmap, self.addr, self.len())
+        PtrGuard::read(self.mmap, self.addr, self.len() * self.element_size())
     }
 
     /// Returns a mutable guard for the pointer to the underlying memory.
     pub fn ptr_guard_mut(&self) -> PtrGuardMut {
-        PtrGuardMut::write(self.mmap, self.addr, self.len())
+        PtrGuardMut::write(self.mmap, self.addr, self.len() * self.element_size())
     }
 
     /// Borrows the inner `BitmapSlice`.
@@ -1156,7 +1194,7 @@ where
         unsafe {
             // byteofs must fit in an isize as it was checked in get_array_ref.
             let byteofs = (self.element_size() * index) as isize;
-            let ptr = self.addr.offset(byteofs);
+            let ptr = self.addr.wrapping_offset(byteofs);
             VolatileRef::with_bitmap(ptr, self.bitmap.slice_at(byteofs as usize), self.mmap)
         }
     }
@@ -1250,15 +1288,7 @@ where
     /// }
     /// ```
     pub fn copy_to_volatile_slice<S: BitmapSlice>(&self, slice: VolatileSlice<S>) {
-        // SAFETY: Safe because the pointers are range-checked when the slices
-        // are created, and they never escape the VolatileSlices.
-        // FIXME: ... however, is it really okay to mix non-volatile
-        // operations such as copy with read_volatile and write_volatile?
-        unsafe {
-            let count = min(self.len() * self.element_size(), slice.size);
-            copy(self.addr, slice.addr, count);
-            slice.bitmap.mark_dirty(0, count);
-        }
+        self.to_slice().copy_to_volatile_slice(slice)
     }
 
     /// Copies as many elements of type `T` as possible from `buf` to this slice.

@@ -13,7 +13,7 @@ use std::fs::File;
 use std::os::fd::RawFd;
 use std::{
     io, mem::size_of, os::fd::OwnedFd, os::raw::c_ulong, os::unix::io::AsRawFd,
-    os::unix::io::FromRawFd, ptr::null_mut, result, sync::Arc,
+    os::unix::io::FromRawFd, ptr::null_mut, ptr::NonNull, result, sync::Arc,
 };
 use vmm_sys_util::eventfd::EventFd;
 
@@ -389,7 +389,7 @@ impl<B: Bitmap> VolatileMemory for MmapRegion<B> {
             // ever hand out volatile accessors.
             unsafe {
                 VolatileSlice::with_bitmap(
-                    self.as_ptr().add(offset),
+                    self.as_ptr().wrapping_add(offset),
                     count,
                     self.bitmap.slice_at(offset),
                     mmap_info,
@@ -1157,6 +1157,8 @@ impl MmapXen {
         len: usize,
     ) -> MmapXenSlice {
         match mmap_xen {
+            // mmap() rejects a zero length, and an empty access needs no pages.
+            Some(_) if len == 0 => MmapXenSlice::raw(NonNull::dangling().as_ptr()),
             Some(mmap_xen) => mmap_xen.mmap.mmap_slice(addr, prot, len).unwrap(),
             None => MmapXenSlice::raw(addr),
         }
@@ -1343,5 +1345,116 @@ mod tests {
         assert_eq!(r.count, 0x100);
         assert_eq!(r.pad, 0);
         assert_eq!(r.index, 0);
+    }
+
+    // The mocked ioctls map every access from the start of the file, so tests that check data
+    // start their slices in the first page.
+    fn lazy_grant_region(size: usize) -> MmapRegion {
+        let mut range = MmapRange::initialized(true);
+        range.size = size;
+        range.mmap_flags = MmapXenFlags::GRANT.bits() | MmapXenFlags::NO_ADVANCE_MAP.bits();
+        let file = range.file_offset.as_ref().unwrap().file();
+        file.set_len(size as u64).unwrap();
+        MmapRegion::from_range(range).unwrap()
+    }
+
+    #[test]
+    fn test_lazy_grant_copy() {
+        let region = lazy_grant_region(0x4000);
+        let lazy = region.get_slice(0x100, 0x100).unwrap();
+        let mut input = [0x5au8; 0x80];
+        let mut output = [0xffu8; 0x100];
+
+        lazy.copy_from(&[0u8; 0x100]);
+        VolatileSlice::from(&mut input[..]).copy_to_volatile_slice(lazy);
+        lazy.copy_to_volatile_slice(VolatileSlice::from(&mut output[..]));
+        assert_eq!(output[..0x80], [0x5a; 0x80]);
+        assert_eq!(output[0x80..], [0; 0x80]);
+
+        let array = region.get_array_ref::<u32>(0x100, 0x20).unwrap();
+        output.fill(0xff);
+        array.copy_to_volatile_slice(VolatileSlice::from(&mut output[..]));
+        assert_eq!(output[..0x80], [0x5a; 0x80]);
+        assert_eq!(output[0x80..], [0xff; 0x80]);
+    }
+
+    #[test]
+    fn test_lazy_grant_overlapping_copy() {
+        use crate::Bytes;
+
+        let region = lazy_grant_region(0x8000);
+        let mem = region.as_volatile_slice();
+        let data: Vec<u8> = (0..0x4010).map(|i| (i % 251) as u8).collect();
+
+        for (src, dst) in [(0, 0x10), (0x10, 0)] {
+            mem.write_slice(&data, 0).unwrap();
+            let src_slice = mem.get_slice(src, 0x4000).unwrap();
+            src_slice.copy_to_volatile_slice(mem.get_slice(dst, 0x4000).unwrap());
+            let mut output = vec![0u8; 0x4000];
+            mem.read_slice(&mut output, dst).unwrap();
+            assert_eq!(output, data[src..src + 0x4000]);
+        }
+    }
+
+    #[test]
+    fn test_lazy_grant_array_across_pages() {
+        let page = page_size() as usize;
+        let region = lazy_grant_region(4 * page);
+        let array = region.get_array_ref::<u64>(page - 16, 4).unwrap();
+        assert_eq!(array.ptr_guard().len(), 32);
+        assert_eq!(array.ptr_guard_mut().len(), 32);
+
+        array.copy_from(&[1, 2, 3, 4]);
+        let mut output = [0u64; 4];
+        assert_eq!(array.copy_to(&mut output), 4);
+        assert_eq!(output, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_lazy_grant_atomics() {
+        use crate::Bytes;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let region = lazy_grant_region(0x4000);
+        let slice = region.get_slice(0x100, 0x100).unwrap();
+        slice.store(0x1234_5678u32, 8, Ordering::SeqCst).unwrap();
+        assert_eq!(slice.load::<u32>(8, Ordering::SeqCst).unwrap(), 0x1234_5678);
+
+        let unsupported = |e: volatile_memory::Error| matches!(e, volatile_memory::Error::IOError(e) if e.kind() == io::ErrorKind::Unsupported);
+        assert!(unsupported(
+            slice.get_atomic_ref::<AtomicU32>(8).unwrap_err()
+        ));
+        assert!(unsupported(
+            unsafe { slice.aligned_as_ref::<u32>(8) }.unwrap_err()
+        ));
+        assert!(unsupported(
+            unsafe { slice.aligned_as_mut::<u32>(8) }.unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn test_lazy_grant_empty_access() {
+        let page = page_size() as usize;
+        let region = lazy_grant_region(4 * page);
+        for offset in [0, page] {
+            let empty = region.get_slice(offset, 0).unwrap();
+            assert_eq!(empty.ptr_guard().len(), 0);
+            assert_eq!(empty.ptr_guard_mut().len(), 0);
+        }
+    }
+
+    #[test]
+    fn test_lazy_grant_host_address() {
+        use crate::{GuestMemoryError, GuestMemoryRegion, GuestRegionMmap, MemoryRegionAddress};
+
+        let region = GuestRegionMmap::new(lazy_grant_region(0x4000), GuestAddress(0)).unwrap();
+        assert_matches!(
+            region.get_host_address(MemoryRegionAddress(0x100)),
+            Err(GuestMemoryError::HostAddressNotAvailable)
+        );
+        assert_matches!(
+            region.get_host_address(MemoryRegionAddress(0x4000)),
+            Err(GuestMemoryError::InvalidBackendAddress)
+        );
     }
 }
